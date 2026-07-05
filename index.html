@@ -127,11 +127,15 @@ async function adjudicate(job, bundle) {
   const key = lget(LS.anth);
   if (!key) throw new Error("no-key");
   const adj = bundle?.adjudication || {};
-  const prompt = (adj.promptTemplate || "")
-    .replace("{profile}", bundle?.profile || "")
-    .replace("{title}", job.title || "").replace("{company}", job.company || "")
-    .replace("{location}", job.location || "n/a")
-    .replace("{description}", (job.desc || "").slice(0, 6000));
+  // split/join, not String.replace — job text can contain '$' which replace()
+  // would treat as a special replacement pattern.
+  const fill = (s, tok, val) => s.split(tok).join(val ?? "");
+  let prompt = adj.promptTemplate || "";
+  prompt = fill(prompt, "{profile}", bundle?.profile || "");
+  prompt = fill(prompt, "{title}", job.title || "");
+  prompt = fill(prompt, "{company}", job.company || "");
+  prompt = fill(prompt, "{location}", job.location || "n/a");
+  prompt = fill(prompt, "{description}", (job.desc || "").slice(0, 6000));
   const r = await fetch("https://api.anthropic.com/v1/messages", {
     method:"POST",
     headers:{ "Content-Type":"application/json", "x-api-key":key,
@@ -301,8 +305,8 @@ function App(){
       const prev = state.jobs[job.key] || { status:"new" };
       persistState({ ...state, jobs: { ...state.jobs, [job.key]: { ...prev, adj, updatedAt:Date.now() } } });
     } catch(e){
-      flash(e.message==="no-key" ? "Add your Anthropic key in Set-up" :
-            e.message==="no-key" ? "" : "Assessment failed — " + e.message);
+      flash(e.message==="no-key" ? "Add your Anthropic key in Set-up"
+                                 : "Assessment failed — " + e.message);
     }
     setAssessing(null);
   };
