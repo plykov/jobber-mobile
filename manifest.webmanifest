@@ -1,0 +1,14 @@
+{
+  "name": "Jobber Pipeline",
+  "short_name": "Pipeline",
+  "description": "Senior enterprise-sales job digest, tracker and cover-letter drafting.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#16283F",
+  "theme_color": "#16283F",
+  "icons": [
+    { "src": "./icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

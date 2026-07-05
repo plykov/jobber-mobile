@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#16283F" />
+<title>Pipeline — mobile</title>
+<link rel="manifest" href="./manifest.webmanifest" />
+<link rel="apple-touch-icon" href="./icon.svg" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<script src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js" crossorigin></script>
+<script src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+html,body,#root{height:100%;margin:0;background:#F4F5F2;-webkit-tap-highlight-color:transparent;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+#err{display:none;white-space:pre-wrap;padding:16px;color:#9B3324;font:13px ui-monospace,Menlo,monospace}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<pre id="err"></pre>
+<script>
+/* On-screen error reporting (phones have no console). */
+function showErr(m){var e=document.getElementById("err");e.style.display="block";e.textContent="Error: "+m+"\n\nScreenshot this and send it back.";}
+window.addEventListener("error",function(ev){showErr((ev.error&&ev.error.stack)||ev.message);});
+window.addEventListener("unhandledrejection",function(ev){showErr("promise: "+((ev.reason&&ev.reason.message)||ev.reason));});
+window.addEventListener("load",function(){ if(!window.React||!window.ReactDOM){showErr("React failed to load from CDN. Check your connection and reload.");}});
+/* Register the service worker for offline reading + home-screen install. */
+if("serviceWorker" in navigator){window.addEventListener("load",function(){navigator.serviceWorker.register("./sw.js").catch(function(){});});}
+</script>
+<script>
+try {
+const { useState, useEffect, useRef, useCallback } = React;
+const h = React.createElement;
+
+/* ============================================================
+   JOBBER — MOBILE CONSUMER CLIENT
+   Reads the cloud pipeline's output (digest.json + bundle.json) from a
+   PRIVATE GitHub Gist and lets you review / shortlist / apply / draft
+   letters on the phone. Review state (Tracker) syncs back to the same
+   gist so phone and laptop stay in agreement.
+
+   It does NOT collect or score jobs — that's the Python pipeline's job
+   (its results already account for Workday/SmartRecruiters etc. which
+   the browser can't reach). This file is a pure view/act client, so it
+   never drifts from scoring.py. All candidate-specific content arrives
+   at runtime in bundle.json; nothing personal is baked into this file.
+   ============================================================ */
+
+const C = { ink:"#16283F", inkSoft:"#33475F", paper:"#F4F5F2", card:"#FFFFFF",
+  line:"#DFE3DD", teal:"#0F766E", tealSoft:"#E4F0EE", amber:"#9A6A0B",
+  amberSoft:"#F5ECD9", red:"#9B3324", redSoft:"#F3E4E1", mute:"#6B7686" };
+const mono = { fontFamily:"ui-monospace, SFMono-Regular, Menlo, monospace" };
+
+/* ---------------- config: tokens + gist id (localStorage) ---------------- */
+const LS = {
+  gh:    "jobber-gh-token",      // fine-grained PAT with gist read/write
+  gist:  "jobber-gist-id",       // the private gist holding the data files
+  anth:  "jobber-anthropic-key", // optional, for in-app AI assess
+  state: "jobber-state-v1",      // local cache of tracker state
+  cache: "jobber-data-cache-v1", // last-good bundle+digest for offline
+};
+const lget = k => { try { return localStorage.getItem(k) || ""; } catch { return ""; } };
+const lset = (k,v) => { try { localStorage.setItem(k,v); } catch {} };
+
+/* ---------------- GitHub Gist data layer ---------------- */
+// The gist has three files: digest.json (jobs, written by cron), bundle.json
+// (profile/templates/prompt, written by cron) and state.json (tracker,
+// written by this app). GitHub's API is CORS-open, so this works in-browser.
+async function gistGet() {
+  const id = lget(LS.gist), token = lget(LS.gh);
+  if (!id) throw new Error("no-gist");
+  const headers = { "Accept": "application/vnd.github+json" };
+  if (token) headers["Authorization"] = "Bearer " + token;
+  const r = await fetch("https://api.github.com/gists/" + id, { headers, cache:"no-store" });
+  if (r.status === 404) throw new Error("gist-404");
+  if (r.status === 401 || r.status === 403) throw new Error("gist-auth");
+  if (!r.ok) throw new Error("gist-http-" + r.status);
+  const data = await r.json();
+  const files = data.files || {};
+  const readFile = name => {
+    const f = files[name];
+    if (!f) return null;
+    // gists truncate large files; fetch raw_url when needed
+    if (f.truncated && f.raw_url) return fetch(f.raw_url).then(x => x.json());
+    try { return JSON.parse(f.content); } catch { return null; }
+  };
+  const [digest, bundle, state] = await Promise.all([
+    readFile("digest.json"), readFile("bundle.json"), readFile("state.json"),
+  ]);
+  return { digest, bundle, state };
+}
+
+async function gistPatchState(stateObj) {
+  const id = lget(LS.gist), token = lget(LS.gh);
+  if (!id || !token) throw new Error("no-write-token");
+  const r = await fetch("https://api.github.com/gists/" + id, {
+    method: "PATCH",
+    headers: { "Authorization":"Bearer "+token, "Accept":"application/vnd.github+json",
+               "Content-Type":"application/json" },
+    body: JSON.stringify({ files: { "state.json": { content: JSON.stringify(stateObj, null, 2) } } }),
+  });
+  if (!r.ok) throw new Error("state-write-" + r.status);
+}
+
+/* ---------------- state model ---------------- */
+// state.jobs: { [key]: {status, appliedAt, adj, updatedAt} }  (overlay on digest)
+// Merge rule: per-job last-write-wins by updatedAt, so multi-device is safe.
+const emptyState = () => ({ jobs:{}, updatedAt:0 });
+function loadLocalState(){ try { return JSON.parse(lget(LS.state)) || emptyState(); } catch { return emptyState(); } }
+function mergeStates(a, b){
+  const out = { jobs:{}, updatedAt: Math.max(a?.updatedAt||0, b?.updatedAt||0) };
+  const keys = new Set([...Object.keys(a?.jobs||{}), ...Object.keys(b?.jobs||{})]);
+  for (const k of keys){
+    const ja = (a?.jobs||{})[k], jb = (b?.jobs||{})[k];
+    if (!ja) out.jobs[k] = jb; else if (!jb) out.jobs[k] = ja;
+    else out.jobs[k] = (jb.updatedAt||0) >= (ja.updatedAt||0) ? jb : ja;
+  }
+  return out;
+}
+const jobKey = j => (j.company||"").toLowerCase().replace(/[^a-z0-9]/g,"") + "|" +
+                    (j.title||"").toLowerCase().replace(/[^a-z0-9]/g,"");
+
+/* ---------------- adjudication (optional, direct Anthropic call) ---------------- */
+async function adjudicate(job, bundle) {
+  const key = lget(LS.anth);
+  if (!key) throw new Error("no-key");
+  const adj = bundle?.adjudication || {};
+  const prompt = (adj.promptTemplate || "")
+    .replace("{profile}", bundle?.profile || "")
+    .replace("{title}", job.title || "").replace("{company}", job.company || "")
+    .replace("{location}", job.location || "n/a")
+    .replace("{description}", (job.desc || "").slice(0, 6000));
+  const r = await fetch("https://api.anthropic.com/v1/messages", {
+    method:"POST",
+    headers:{ "Content-Type":"application/json", "x-api-key":key,
+      "anthropic-version":"2023-06-01", "anthropic-dangerous-direct-browser-access":"true" },
+    body: JSON.stringify({ model: adj.model || "claude-sonnet-4-6", max_tokens:1200,
+      system: adj.system || "", messages:[{role:"user", content: prompt}] }),
+  });
+  const data = await r.json();
+  if (data.error) throw new Error(data.error.message || "api error");
+  const text = (data.content||[]).filter(b=>b.type==="text").map(b=>b.text).join("");
+  const cleaned = text.replace(/^```(json)?|```$/gm, "").trim();
+  const start = cleaned.search(/[{[]/);
+  return JSON.parse(start > 0 ? cleaned.slice(start) : cleaned);
+}
+
+/* ---------------- letter fill ---------------- */
+function fillLetter(tmpl, job){
+  const adj = job.adj || {};
+  return (tmpl || "")
+    .replaceAll("{{COMPANY}}", job.company || "")
+    .replaceAll("{{ROLE}}", job.title || "")
+    .replaceAll("{{HOOK}}", adj.cover_letter_angle || "{{HOOK}}");
+}
+
+/* ================= small UI atoms ================= */
+function Btn({children,onClick,tone="ink",small,disabled}){
+  const bg = tone==="teal"?C.teal:tone==="ghost"?"transparent":tone==="red"?C.red:C.ink;
+  const fg = tone==="ghost"?C.ink:"#fff";
+  return h("button",{onClick,disabled,
+    className:`rounded-md font-semibold ${small?"px-3 py-1.5 text-xs":"px-4 py-2.5 text-sm"} ${disabled?"opacity-40":"active:opacity-70"}`,
+    style:{background:bg,color:fg,border:tone==="ghost"?`1px solid ${C.line}`:"none"}}, children);
+}
+function Tag({children,tone}){
+  const bg = tone==="teal"?C.tealSoft:tone==="red"?C.redSoft:tone==="amber"?C.amberSoft:C.paper;
+  const fg = tone==="teal"?C.teal:tone==="red"?C.red:tone==="amber"?C.amber:C.inkSoft;
+  return h("span",{className:"inline-block px-2 py-0.5 mr-1 mb-1 rounded",
+    style:{...mono,fontSize:10,background:bg,color:fg}}, children);
+}
+function ScoreRail({score,verdict}){
+  const col = verdict==="apply"?C.teal:verdict==="skip"?C.red:score>=70?C.teal:score>=45?C.ink:C.mute;
+  return h("div",{className:"flex flex-col items-center justify-center px-3 py-3 shrink-0",
+    style:{background:C.paper,borderRight:`1px solid ${C.line}`,minWidth:58}},
+    h("div",{style:{...mono,color:col,fontSize:22,fontWeight:700,lineHeight:1}}, score ?? "–"),
+    h("div",{style:{...mono,color:C.mute,fontSize:9,letterSpacing:1,marginTop:3}}, verdict?verdict.toUpperCase():"SCORE"));
+}
+
+/* ================= job card ================= */
+function JobCard({job,onAction,onAssess,onLetter,assessing}){
+  const [open,setOpen] = useState(false);
+  const adj = job.adj;
+  return h("div",{className:"rounded-lg overflow-hidden mb-3 flex",style:{background:C.card,border:`1px solid ${C.line}`}},
+    h(ScoreRail,{score:job.score,verdict:adj?.verdict}),
+    h("div",{className:"flex-1 p-3 min-w-0"},
+      h("div",{className:"font-bold leading-snug",style:{color:C.ink,fontSize:15}}, job.title),
+      h("div",{className:"mt-0.5",style:{color:C.inkSoft,fontSize:13}}, job.company + (job.location?` · ${job.location}`:"")),
+      h("div",{className:"mt-2"}, (job.reasons||[]).slice(0, open?99:2).map((r,i)=>h(Tag,{key:i}, r))),
+      adj && h("div",{className:"mt-2 rounded-md p-2",style:{background:C.paper}},
+        h("div",{style:{...mono,fontSize:11,color:C.ink}}, "CLAUDE ", adj.fit_score, "/100 · CV: ", adj.cv_variant, " · ", adj.cover_letter_template),
+        h("div",{className:"mt-1",style:{fontSize:12,color:C.inkSoft}}, adj.cover_letter_angle),
+        open && h("div",{className:"mt-1",style:{fontSize:12,color:C.inkSoft}},
+          h("div",{className:"font-semibold mt-1",style:{color:C.ink}}, "Talking points"),
+          (adj.talking_points||[]).map((t,i)=>h("div",{key:i}, "• ", t)),
+          (adj.red_flags||[]).length>0 && h(React.Fragment,null,
+            h("div",{className:"font-semibold mt-1",style:{color:C.red}}, "Red flags"),
+            adj.red_flags.map((t,i)=>h("div",{key:i}, "• ", t))))),
+      open && job.desc && h("div",{className:"mt-2",style:{fontSize:12,color:C.inkSoft,maxHeight:180,overflowY:"auto"}}, job.desc),
+      h("div",{className:"flex flex-wrap gap-2 mt-3 items-center"},
+        job.status==="new" && h(React.Fragment,null,
+          h(Btn,{small:true,tone:"teal",onClick:()=>onAction(job,"approved")}, "Shortlist"),
+          h(Btn,{small:true,tone:"ghost",onClick:()=>onAction(job,"skipped")}, "Skip"),
+          h(Btn,{small:true,onClick:()=>onAssess(job),disabled:assessing===job.key},
+            assessing===job.key?"Assessing…":adj?"Re-assess":"AI assess")),
+        job.status==="approved" && h(React.Fragment,null,
+          h(Btn,{small:true,tone:"teal",onClick:()=>onAction(job,"applied")}, "Mark applied"),
+          adj && h(Btn,{small:true,onClick:()=>onLetter(job)}, "Draft letter"),
+          !adj && h(Btn,{small:true,onClick:()=>onAssess(job),disabled:assessing===job.key},
+            assessing===job.key?"Assessing…":"AI assess"),
+          h(Btn,{small:true,tone:"ghost",onClick:()=>onAction(job,"skipped")}, "Drop")),
+        job.status==="applied" && h(React.Fragment,null,
+          adj && h(Btn,{small:true,onClick:()=>onLetter(job)}, "Letter"),
+          h(Btn,{small:true,tone:"ghost",onClick:()=>onAction(job,"skipped")}, "Close")),
+        h("a",{href:job.url,target:"_blank",rel:"noreferrer",className:"text-xs font-semibold underline ml-auto",style:{color:C.ink}}, "Open posting ↗"),
+        h("button",{onClick:()=>setOpen(!open),className:"text-xs",style:{color:C.mute}}, open?"less":"more")),
+      job.status==="applied" && job.appliedAt && (()=>{
+        const days = Math.floor((Date.now()-job.appliedAt)/86400000), due = days>=5;
+        return h("div",{className:"mt-2",style:{...mono,fontSize:11,color:due?C.amber:C.mute}}, "applied ", days, "d ago", due?" · FOLLOW UP":"");
+      })()));
+}
+
+/* ================= main app ================= */
+function App(){
+  const [ready,setReady] = useState(false);
+  const [bundle,setBundle] = useState(null);
+  const [digest,setDigest] = useState([]);       // jobs from cron
+  const [state,setState] = useState(emptyState); // tracker overlay
+  const [tab,setTab] = useState("digest");
+  const [status,setStatus] = useState("");       // sync status line
+  const [assessing,setAssessing] = useState(null);
+  const [letter,setLetter] = useState(null);
+  const [toast,setToast] = useState("");
+  const stateRef = useRef(state); stateRef.current = state;
+  const flash = m => { setToast(m); setTimeout(()=>setToast(""), 2400); };
+
+  // --- boot: local cache first (instant + offline), then network ---
+  useEffect(()=>{
+    const local = loadLocalState();
+    setState(local);
+    try {
+      const cached = JSON.parse(lget(LS.cache) || "null");
+      if (cached){ setBundle(cached.bundle); setDigest(cached.digest || []); }
+    } catch {}
+    setReady(true);
+    if (lget(LS.gist)) refresh(local);
+    // eslint-disable-next-line
+  },[]);
+
+  const persistState = useCallback((next)=>{
+    next = { ...next, updatedAt: Date.now() };
+    setState(next); lset(LS.state, JSON.stringify(next));
+    if (lget(LS.gh) && lget(LS.gist)) {
+      gistPatchState(next).then(()=>setStatus("synced " + new Date().toLocaleTimeString()))
+        .catch(e=>setStatus("state not synced (" + e.message + ")"));
+    }
+  },[]);
+
+  async function refresh(baseState){
+    setStatus("syncing…");
+    try {
+      const { digest:dg, bundle:bd, state:remote } = await gistGet();
+      if (bd) setBundle(bd);
+      const jobs = (dg && dg.jobs) ? dg.jobs : [];
+      setDigest(jobs);
+      lset(LS.cache, JSON.stringify({ bundle: bd, digest: jobs }));
+      if (remote){
+        const merged = mergeStates(baseState || stateRef.current, remote);
+        setState(merged); lset(LS.state, JSON.stringify(merged));
+      }
+      setStatus("updated " + new Date().toLocaleTimeString() +
+                (dg?.generated ? " · digest " + dg.generated.slice(0,16).replace("T"," ") : ""));
+    } catch(e){
+      const msg = { "no-gist":"Set your Gist ID in Set-up",
+        "gist-404":"Gist not found — check the ID",
+        "gist-auth":"Token rejected — check the Gist token",
+        "no-key":"" }[e.message] || ("Sync failed: " + e.message);
+      setStatus(msg || "offline — showing cached data");
+    }
+  }
+
+  // --- derive the merged job list: digest + tracker overlay ---
+  const jobs = digest.map(j => {
+    const key = jobKey(j);
+    const ov = state.jobs[key] || {};
+    return { ...j, key, status: ov.status || "new",
+             appliedAt: ov.appliedAt, adj: ov.adj || j.adj };
+  });
+  const act = (job, newStatus) => {
+    const key = job.key, prev = state.jobs[key] || {};
+    const entry = { ...prev, status:newStatus, updatedAt:Date.now(),
+                    adj: job.adj || prev.adj };
+    if (newStatus === "applied") entry.appliedAt = prev.appliedAt || Date.now();
+    persistState({ ...state, jobs: { ...state.jobs, [key]: entry } });
+  };
+  const assess = async job => {
+    setAssessing(job.key);
+    try {
+      const adj = await adjudicate(job, bundle);
+      const prev = state.jobs[job.key] || { status:"new" };
+      persistState({ ...state, jobs: { ...state.jobs, [job.key]: { ...prev, adj, updatedAt:Date.now() } } });
+    } catch(e){
+      flash(e.message==="no-key" ? "Add your Anthropic key in Set-up" :
+            e.message==="no-key" ? "" : "Assessment failed — " + e.message);
+    }
+    setAssessing(null);
+  };
+  const openLetter = job => {
+    const t = (bundle?.templates || {})[job.adj?.cover_letter_template] || (bundle?.templates||{}).generic || "";
+    setLetter({ job, text: fillLetter(t, job) }); setTab("letters");
+  };
+
+  if (!ready) return h("div",{className:"min-h-screen flex items-center justify-center",style:{background:C.paper}},
+    h("div",{style:{...mono,color:C.mute}}, "loading…"));
+
+  const newJobs   = jobs.filter(j=>j.status==="new").sort((a,b)=>(b.score||0)-(a.score||0));
+  const shortlist = jobs.filter(j=>j.status==="approved").sort((a,b)=>(b.score||0)-(a.score||0));
+  const applied   = jobs.filter(j=>j.status==="applied").sort((a,b)=>(b.appliedAt||0)-(a.appliedAt||0));
+  const tabs = [["digest","Digest",newJobs.length],["tracker","Tracker",shortlist.length+applied.length],
+               ["letters","Letters",null],["settings","Set-up",null]];
+
+  const configured = !!lget(LS.gist);
+
+  return h("div",{className:"min-h-screen pb-24",style:{background:C.paper,color:C.ink}},
+    /* header */
+    h("div",{className:"sticky top-0 z-10 px-4 pt-4 pb-3",style:{background:C.ink}},
+      h("div",{className:"flex items-end justify-between"},
+        h("div",null,
+          h("div",{className:"font-black tracking-tight",style:{color:"#fff",fontSize:20}}, "PIPELINE"),
+          h("div",{style:{...mono,fontSize:10,color:"#9FB0C6",letterSpacing:1}}, "MOBILE · ", digest.length, " IN DIGEST")),
+        h(Btn,{small:true,tone:"teal",onClick:()=>refresh()}, "Refresh")),
+      status && h("div",{className:"mt-2",style:{...mono,fontSize:10,color:"#9FB0C6"}}, status)),
+
+    h("div",{className:"px-4 pt-4 max-w-xl mx-auto"},
+      /* ---- first-run / not configured ---- */
+      !configured && tab!=="settings" && h("div",{className:"rounded-lg p-6 text-center",style:{background:C.card,border:`1px solid ${C.line}`}},
+        h("div",{className:"font-bold"}, "Connect your data"),
+        h("div",{className:"mt-1 text-sm",style:{color:C.mute}}, "Open Set-up and paste your Gist ID + token to load the digest your pipeline publishes."),
+        h("div",{className:"mt-3"}, h(Btn,{small:true,onClick:()=>setTab("settings")}, "Go to Set-up"))),
+
+      /* ---- digest ---- */
+      tab==="digest" && configured && (newJobs.length===0
+        ? h("div",{className:"rounded-lg p-6 text-center",style:{background:C.card,border:`1px solid ${C.line}`}},
+            h("div",{className:"font-bold"}, "No new matches"),
+            h("div",{className:"mt-1 text-sm",style:{color:C.mute}}, "Pull Refresh after the next pipeline run, or check the Tracker."))
+        : newJobs.map(j=>h(JobCard,{key:j.key,job:j,onAction:act,onAssess:assess,onLetter:openLetter,assessing}))),
+
+      /* ---- tracker ---- */
+      tab==="tracker" && h(React.Fragment,null,
+        h("div",{style:{...mono,fontSize:11,color:C.mute,letterSpacing:1},className:"mb-2"}, "SHORTLIST (", shortlist.length, ")"),
+        shortlist.length===0 && h("div",{className:"text-sm mb-4",style:{color:C.mute}}, "Shortlisted roles appear here."),
+        shortlist.map(j=>h(JobCard,{key:j.key,job:j,onAction:act,onAssess:assess,onLetter:openLetter,assessing})),
+        h("div",{style:{...mono,fontSize:11,color:C.mute,letterSpacing:1},className:"mb-2 mt-5"}, "APPLIED (", applied.length, ")"),
+        applied.map(j=>h(JobCard,{key:j.key,job:j,onAction:act,onAssess:assess,onLetter:openLetter,assessing}))),
+
+      /* ---- letters ---- */
+      tab==="letters" && h(React.Fragment,null,
+        letter ? h("div",{className:"rounded-lg p-3",style:{background:C.card,border:`1px solid ${C.line}`}},
+            h("div",{className:"font-bold text-sm"}, letter.job.company, " — ", letter.job.title),
+            h("div",{className:"mt-1 text-xs",style:{color:C.amber}}, "Before sending: rewrite the hook in your voice, fill {{SPECIFIC}} with one real detail from the posting, and use a real name where findable."),
+            h("textarea",{value:letter.text,onChange:e=>setLetter({...letter,text:e.target.value}),rows:18,
+              className:"w-full mt-2 rounded-md p-2 text-sm",style:{border:`1px solid ${C.line}`,color:C.ink,background:C.paper}}),
+            h("div",{className:"flex gap-2 mt-2"},
+              h(Btn,{small:true,tone:"teal",onClick:async()=>{try{await navigator.clipboard.writeText(letter.text);flash("Copied");}catch{flash("Copy blocked — select manually");}}}, "Copy letter"),
+              h(Btn,{small:true,tone:"ghost",onClick:()=>setLetter(null)}, "Templates")))
+          : h(React.Fragment,null,
+            h("div",{className:"text-sm mb-3",style:{color:C.inkSoft}}, "Sector templates from your pipeline. Draft from an assessed job (Tracker → Draft letter) to pre-fill, or browse raw:"),
+            Object.keys(bundle?.templates || {}).length===0
+              ? h("div",{className:"text-sm",style:{color:C.mute}}, "Templates load with your data. Refresh once connected.")
+              : Object.keys(bundle.templates).map(k=>h("button",{key:k,
+                  onClick:()=>setLetter({job:{company:"{{COMPANY}}",title:"{{ROLE}}"},text:bundle.templates[k]}),
+                  className:"w-full text-left rounded-lg p-3 mb-2 font-semibold text-sm",
+                  style:{background:C.card,border:`1px solid ${C.line}`,color:C.ink}}, k.replace(/_/g," "))))),
+
+      /* ---- settings ---- */
+      tab==="settings" && h("div",{className:"rounded-lg p-4",style:{background:C.card,border:`1px solid ${C.line}`}},
+        h("div",{className:"font-bold text-sm"}, "Private Gist ID"),
+        h("input",{type:"text",placeholder:"e.g. 3a1f… (the gist that holds digest.json)",defaultValue:lget(LS.gist),
+          onChange:e=>lset(LS.gist, e.target.value.trim()),
+          className:"w-full mt-2 mb-1 rounded-md px-2 py-2 text-sm",style:{border:`1px solid ${C.line}`,color:C.ink,background:C.paper}}),
+        h("div",{className:"text-xs mb-4",style:{color:C.mute}}, "The gist your pipeline publishes digest.json + bundle.json to. Copy the ID from its URL."),
+
+        h("div",{className:"font-bold text-sm"}, "GitHub token (gist scope)"),
+        h("input",{type:"password",placeholder:"github_pat_… (read+write gist)",defaultValue:lget(LS.gh),
+          onChange:e=>lset(LS.gh, e.target.value.trim()),
+          className:"w-full mt-2 mb-1 rounded-md px-2 py-2 text-sm",style:{border:`1px solid ${C.line}`,color:C.ink,background:C.paper}}),
+        h("div",{className:"text-xs mb-4",style:{color:C.mute}}, "Fine-grained token with Gist read/write. Needed to read a private gist and to sync your Tracker across devices. Stored only in this browser."),
+
+        h("div",{className:"font-bold text-sm"}, "Anthropic key (optional — AI assess)"),
+        h("input",{type:"password",placeholder:"sk-ant-…",defaultValue:lget(LS.anth),
+          onChange:e=>lset(LS.anth, e.target.value.trim()),
+          className:"w-full mt-2 mb-1 rounded-md px-2 py-2 text-sm",style:{border:`1px solid ${C.line}`,color:C.ink,background:C.paper}}),
+        h("div",{className:"text-xs mb-4",style:{color:C.mute}}, "For in-app re-assessment. The cron already adjudicates the top digest jobs, so this is optional."),
+
+        h("div",{className:"flex gap-2 mt-2"},
+          h(Btn,{small:true,tone:"teal",onClick:()=>refresh()}, "Connect / Refresh"),
+          h(Btn,{small:true,tone:"ghost",onClick:()=>{
+            const s = stateRef.current, jobs2 = {...s.jobs};
+            Object.keys(jobs2).forEach(k=>{ if(jobs2[k].status==="skipped") delete jobs2[k]; });
+            persistState({ ...s, jobs: jobs2 }); flash("Cleared skipped");
+          }}, "Clear skipped")),
+        h("div",{className:"mt-4",style:{...mono,fontSize:11,color:C.inkSoft}},
+          bundle?.generated ? "bundle " + bundle.generated.replace("T"," ") : "no bundle yet",
+          " · schema v", bundle?.schemaVersion ?? "?"),
+        status && h("div",{className:"mt-1",style:{...mono,fontSize:11,color:C.mute}}, status),
+        h("div",{className:"text-xs mt-3",style:{color:C.mute}},
+          "This app only reads what the pipeline publishes; it doesn't poll job boards itself (the phone can't reach Workday/SmartRecruiters). Run the Python pipeline on your laptop or via the daily cron for fresh data."))),
+
+    toast && h("div",{className:"fixed left-1/2 -translate-x-1/2 bottom-20 px-4 py-2 rounded-md text-sm font-semibold z-30",style:{background:C.ink,color:"#fff"}}, toast),
+
+    /* bottom nav */
+    h("div",{className:"fixed bottom-0 left-0 right-0 z-20 flex",style:{background:C.card,borderTop:`1px solid ${C.line}`}},
+      tabs.map(([id,label,count])=>h("button",{key:id,onClick:()=>setTab(id),className:"flex-1 py-3 text-center"},
+        h("div",{className:"text-xs font-bold",style:{color:tab===id?C.ink:C.mute}}, label, count!=null&&count>0?` · ${count}`:""),
+        h("div",{className:"mx-auto mt-1 rounded-full",style:{width:24,height:3,background:tab===id?C.teal:"transparent"}})))));
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(h(App));
+} catch (e) { showErr((e && e.stack) || String(e)); }
+</script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+# This repo holds only the generic app shell — no data, no secrets.
+# (Personal data lives in a private Gist, not here.)
+.DS_Store
+Thumbs.db
