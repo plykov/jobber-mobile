@@ -6,7 +6,7 @@
    - Data (the GitHub Gist API): never cached here — the app keeps its own
      last-good copy in localStorage and shows that when offline.
 */
-const CACHE = "jobber-shell-v3";
+const CACHE = "jobber-shell-v4";
 const SHELL = ["./", "./index.html", "./manifest.webmanifest", "./icon.svg"];
 
 self.addEventListener("install", (e) => {

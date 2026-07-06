@@ -68,12 +68,26 @@ const lset = (k,v) => { try { localStorage.setItem(k,v); } catch {} };
 // The gist has three files: digest.json (jobs, written by cron), bundle.json
 // (profile/templates/prompt, written by cron) and state.json (tracker,
 // written by this app). GitHub's API is CORS-open, so this works in-browser.
+// Accept a bare gist id OR a full gist URL pasted into the field.
+function cleanGistId(raw){
+  let s = (raw || "").trim();
+  const m = s.match(/gist\.github\.com\/(?:[^/]+\/)?([0-9a-fA-F]+)/);
+  if (m) return m[1];
+  return s.split(/[?#]/)[0].replace(/\/+$/, "").split("/").pop();
+}
 async function gistGet() {
-  const id = lget(LS.gist), token = lget(LS.gh);
+  const id = cleanGistId(lget(LS.gist)), token = lget(LS.gh).trim();
   if (!id) throw new Error("no-gist");
   const headers = { "Accept": "application/vnd.github+json" };
   if (token) headers["Authorization"] = "Bearer " + token;
-  const r = await fetch("https://api.github.com/gists/" + id, { headers, cache:"no-store" });
+  let r;
+  try {
+    r = await fetch("https://api.github.com/gists/" + id, { headers, cache:"no-store" });
+  } catch (_) {
+    // TypeError "Failed to fetch" = the request never reached GitHub
+    // (offline, or a content/ad blocker / network is blocking api.github.com).
+    throw new Error("network");
+  }
   if (r.status === 404) throw new Error("gist-404");
   if (r.status === 401 || r.status === 403) throw new Error("gist-auth");
   if (!r.ok) throw new Error("gist-http-" + r.status);
@@ -93,14 +107,17 @@ async function gistGet() {
 }
 
 async function gistPatchState(stateObj) {
-  const id = lget(LS.gist), token = lget(LS.gh);
+  const id = cleanGistId(lget(LS.gist)), token = lget(LS.gh).trim();
   if (!id || !token) throw new Error("no-write-token");
-  const r = await fetch("https://api.github.com/gists/" + id, {
-    method: "PATCH",
-    headers: { "Authorization":"Bearer "+token, "Accept":"application/vnd.github+json",
-               "Content-Type":"application/json" },
-    body: JSON.stringify({ files: { "state.json": { content: JSON.stringify(stateObj, null, 2) } } }),
-  });
+  let r;
+  try {
+    r = await fetch("https://api.github.com/gists/" + id, {
+      method: "PATCH",
+      headers: { "Authorization":"Bearer "+token, "Accept":"application/vnd.github+json",
+                 "Content-Type":"application/json" },
+      body: JSON.stringify({ files: { "state.json": { content: JSON.stringify(stateObj, null, 2) } } }),
+    });
+  } catch (_) { throw new Error("network"); }
   if (!r.ok) throw new Error("state-write-" + r.status);
 }
 
@@ -277,8 +294,9 @@ function App(){
                 (dg?.generated ? " · digest " + dg.generated.slice(0,16).replace("T"," ") : ""));
     } catch(e){
       const msg = { "no-gist":"Set your Gist ID in Set-up",
-        "gist-404":"Gist not found — check the ID",
-        "gist-auth":"Token rejected — check the Gist token",
+        "gist-404":"Gist not found — check the ID (paste the bare id or the gist URL)",
+        "gist-auth":"Token rejected — check the Gist token has 'Gists: read and write'",
+        "network":"Can't reach GitHub — you're offline, or an ad/content blocker or your network is blocking api.github.com. Disable the blocker for this site or try another network/browser.",
         "no-key":"" }[e.message] || ("Sync failed: " + e.message);
       setStatus(msg || "offline — showing cached data");
     }
