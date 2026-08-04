@@ -436,13 +436,24 @@ function App(){
       tab==="letters" && h(React.Fragment,null,
         letter ? h("div",{className:"rounded-lg p-3",style:{background:C.card,border:`1px solid ${C.line}`}},
             h("div",{className:"font-bold text-sm"}, letter.job.company, " — ", letter.job.title),
-            h("div",{className:"mt-1 text-xs",style:{color:C.amber}}, "Before sending: rewrite the hook in your voice, fill {{SPECIFIC}} with one real detail from the posting, and use a real name where findable."),
+            h("div",{className:"mt-1 text-xs",style:{color:C.amber}},
+              letter.kind==="cv"
+                ? "Plain-text reference only — build the actual formatted CV (tables, styled headers) before sending, and fill [phone] / [LinkedIn URL] and tailor PROFILE to the posting."
+                : "Before sending: rewrite the hook in your voice, fill {{SPECIFIC}} with one real detail from the posting, and use a real name where findable."),
             h("textarea",{value:letter.text,onChange:e=>setLetter({...letter,text:e.target.value}),rows:18,
               className:"w-full mt-2 rounded-md p-2 text-sm",style:{border:`1px solid ${C.line}`,color:C.ink,background:C.paper}}),
             h("div",{className:"flex gap-2 mt-2"},
-              h(Btn,{small:true,tone:"teal",onClick:async()=>{try{await navigator.clipboard.writeText(letter.text);flash("Copied");}catch{flash("Copy blocked — select manually");}}}, "Copy letter"),
+              h(Btn,{small:true,tone:"teal",onClick:async()=>{try{await navigator.clipboard.writeText(letter.text);flash("Copied");}catch{flash("Copy blocked — select manually");}}}, letter.kind==="cv"?"Copy":"Copy letter"),
               h(Btn,{small:true,tone:"ghost",onClick:()=>setLetter(null)}, "Templates")))
           : h(React.Fragment,null,
+            h("div",{style:{...mono,fontSize:11,color:C.mute,letterSpacing:1},className:"mb-2"}, "CV"),
+            Object.keys(bundle?.cvTemplates || {}).length===0
+              ? h("div",{className:"text-sm mb-4",style:{color:C.mute}}, "CV templates load with your data. Refresh once connected.")
+              : Object.keys(bundle.cvTemplates).map(k=>h("button",{key:"cv-"+k,
+                  onClick:()=>setLetter({job:{company:"CV",title:k+" variant"},kind:"cv",text:bundle.cvTemplates[k]}),
+                  className:"w-full text-left rounded-lg p-3 mb-2 font-semibold text-sm",
+                  style:{background:C.card,border:`1px solid ${C.line}`,color:C.ink}}, k, " variant")),
+            h("div",{style:{...mono,fontSize:11,color:C.mute,letterSpacing:1},className:"mb-2 mt-4"}, "COVER LETTERS"),
             h("div",{className:"text-sm mb-3",style:{color:C.inkSoft}}, "Sector templates from your pipeline. Draft from an assessed job (Tracker → Draft letter) to pre-fill, or browse raw:"),
             Object.keys(bundle?.templates || {}).length===0
               ? h("div",{className:"text-sm",style:{color:C.mute}}, "Templates load with your data. Refresh once connected.")
