@@ -65,8 +65,10 @@ const lget = k => { try { return localStorage.getItem(k) || ""; } catch { return
 const lset = (k,v) => { try { localStorage.setItem(k,v); } catch {} };
 
 /* ---------------- GitHub Gist data layer ---------------- */
-// The gist has three files: digest.json (jobs, written by cron), bundle.json
-// (profile/templates/prompt, written by cron) and state.json (tracker,
+// The gist holds up to four files: digest.json (jobs, written by cron),
+// bundle.json (profile/templates/prompt, written by cron), signals.json
+// (SIGNALS watchlist accounts, written by the signals-poll cron — optional,
+// absent until SIGNALS has run at least once) and state.json (tracker,
 // written by this app). GitHub's API is CORS-open, so this works in-browser.
 // Accept a bare gist id OR a full gist URL pasted into the field.
 function cleanGistId(raw){
@@ -100,10 +102,11 @@ async function gistGet() {
     if (f.truncated && f.raw_url) return fetch(f.raw_url).then(x => x.json());
     try { return JSON.parse(f.content); } catch { return null; }
   };
-  const [digest, bundle, state] = await Promise.all([
+  const [digest, bundle, state, signals] = await Promise.all([
     readFile("digest.json"), readFile("bundle.json"), readFile("state.json"),
+    readFile("signals.json"),
   ]);
-  return { digest, bundle, state };
+  return { digest, bundle, state, signals };
 }
 
 async function gistPatchState(stateObj) {
@@ -199,6 +202,39 @@ function ScoreRail({score,verdict}){
     h("div",{style:{...mono,color:C.mute,fontSize:9,letterSpacing:1,marginTop:3}}, verdict?verdict.toUpperCase():"SCORE"));
 }
 
+/* ================= signals: account card ================= */
+// SIGNALS module: pre-posting intelligence on watchlist accounts. Read-only
+// mirror of ui/app_body.js's AccountCard/trendArrow — keep in sync if either
+// changes. All scoring happens server-side (account_scorer.py); this just
+// renders signals.json.
+function trendArrow(t){
+  if (t == null) return "–";
+  if (t > 0.3) return "▲";
+  if (t < -0.3) return "▼";
+  return "–";
+}
+function AccountCard({a}){
+  const tierColor = a.tier==="active"?C.teal:a.tier==="watch"?C.amber:C.mute;
+  const top = a.topSignals && a.topSignals[0];
+  return h("div",{className:"rounded-lg overflow-hidden mb-3 flex",style:{background:C.card,border:`1px solid ${C.line}`}},
+    h("div",{className:"flex flex-col items-center justify-center px-3 py-3 shrink-0",
+      style:{background:C.paper,borderRight:`1px solid ${C.line}`,minWidth:58}},
+      h("div",{style:{...mono,color:tierColor,fontSize:20,fontWeight:700,lineHeight:1}}, a.score),
+      h("div",{style:{...mono,color:C.mute,fontSize:10,marginTop:3}},
+        trendArrow(a.trend7d), a.trend7d!=null?` ${a.trend7d>0?"+":""}${a.trend7d}`:"")),
+    h("div",{className:"flex-1 p-3 min-w-0"},
+      h("div",{className:"font-bold leading-snug",style:{color:C.ink,fontSize:14}}, a.name),
+      h("div",{className:"mt-0.5",style:{color:C.inkSoft,fontSize:12}},
+        (a.sector||"?") + (a.hqCountry?` · ${a.hqCountry}`:"") + (a.emeaPresence?` · EMEA: ${a.emeaPresence}`:"")),
+      top && h("div",{className:"mt-2",style:{fontSize:12,color:C.inkSoft}},
+        h("span",{style:{fontWeight:600,color:C.ink}}, top.type.replace(/_/g," ")),
+        top.summary?`: ${top.summary}`:""),
+      a.tierChangedAt && h("div",{className:"mt-1",style:{...mono,fontSize:10,color:C.mute}},
+        "moved to ", a.tier, " ", new Date(a.tierChangedAt).toLocaleDateString(),
+        a.tierChangeReason?` (${a.tierChangeReason.replace(/_/g," ")})`:""),
+      a.notes && h("div",{className:"mt-1",style:{fontSize:11,color:C.mute}}, a.notes)));
+}
+
 /* ================= job card ================= */
 function JobCard({job,onAction,onAssess,onLetter,assessing}){
   const [open,setOpen] = useState(false);
@@ -247,6 +283,7 @@ function App(){
   const [ready,setReady] = useState(false);
   const [bundle,setBundle] = useState(null);
   const [digest,setDigest] = useState([]);       // jobs from cron
+  const [signals,setSignals] = useState(null);   // SIGNALS watchlist accounts (optional)
   const [state,setState] = useState(emptyState); // tracker overlay
   const [tab,setTab] = useState("digest");
   const [status,setStatus] = useState("");       // sync status line
@@ -262,7 +299,7 @@ function App(){
     setState(local);
     try {
       const cached = JSON.parse(lget(LS.cache) || "null");
-      if (cached){ setBundle(cached.bundle); setDigest(cached.digest || []); }
+      if (cached){ setBundle(cached.bundle); setDigest(cached.digest || []); setSignals(cached.signals || null); }
     } catch {}
     setReady(true);
     if (lget(LS.gist)) refresh(local);
@@ -281,11 +318,12 @@ function App(){
   async function refresh(baseState){
     setStatus("syncing…");
     try {
-      const { digest:dg, bundle:bd, state:remote } = await gistGet();
+      const { digest:dg, bundle:bd, state:remote, signals:sg } = await gistGet();
       if (bd) setBundle(bd);
       const jobs = (dg && dg.jobs) ? dg.jobs : [];
       setDigest(jobs);
-      lset(LS.cache, JSON.stringify({ bundle: bd, digest: jobs }));
+      setSignals(sg || null);
+      lset(LS.cache, JSON.stringify({ bundle: bd, digest: jobs, signals: sg || null }));
       if (remote){
         const merged = mergeStates(baseState || stateRef.current, remote);
         setState(merged); lset(LS.state, JSON.stringify(merged));
@@ -339,7 +377,9 @@ function App(){
   const newJobs   = jobs.filter(j=>j.status==="new").sort((a,b)=>(b.score||0)-(a.score||0));
   const shortlist = jobs.filter(j=>j.status==="approved").sort((a,b)=>(b.score||0)-(a.score||0));
   const applied   = jobs.filter(j=>j.status==="applied").sort((a,b)=>(b.appliedAt||0)-(a.appliedAt||0));
+  const activeAccounts = (signals?.accounts || []).filter(a=>a.tier==="active").length;
   const tabs = [["digest","Digest",newJobs.length],["tracker","Tracker",shortlist.length+applied.length],
+               ["signals","Signals",activeAccounts],
                ["letters","Letters",null],["settings","Set-up",null]];
 
   const configured = !!lget(LS.gist);
@@ -375,6 +415,22 @@ function App(){
         shortlist.map(j=>h(JobCard,{key:j.key,job:j,onAction:act,onAssess:assess,onLetter:openLetter,assessing})),
         h("div",{style:{...mono,fontSize:11,color:C.mute,letterSpacing:1},className:"mb-2 mt-5"}, "APPLIED (", applied.length, ")"),
         applied.map(j=>h(JobCard,{key:j.key,job:j,onAction:act,onAssess:assess,onLetter:openLetter,assessing}))),
+
+      /* ---- signals: pre-posting intelligence on watchlist accounts ---- */
+      tab==="signals" && configured && (
+        !signals ? h("div",{className:"rounded-lg p-6 text-center",style:{background:C.card,border:`1px solid ${C.line}`}},
+            h("div",{className:"font-bold"}, "No signals data yet"),
+            h("div",{className:"mt-1 text-sm",style:{color:C.mute}}, "Runs once the self-hosted signals-poll cron has published signals.json to your gist. Pull Refresh after its first run."))
+        : !signals.accounts || signals.accounts.length===0 ? h("div",{className:"rounded-lg p-6 text-center",style:{background:C.card,border:`1px solid ${C.line}`}},
+            h("div",{className:"font-bold"}, "No watchlist data yet"),
+            h("div",{className:"mt-1 text-sm",style:{color:C.mute}}, "Run python signals_pipeline.py on the self-hosted side to seed the watchlist."))
+        : ["active","watch","longterm"].map(tier=>{
+            const rows = signals.accounts.filter(a=>a.tier===tier);
+            return h("div",{key:tier},
+              h("div",{style:{...mono,fontSize:11,color:C.mute,letterSpacing:1},className:"mb-2 mt-4"}, tier.toUpperCase(), " (", rows.length, ")"),
+              rows.length===0 && h("div",{className:"text-sm mb-2",style:{color:C.mute}}, "None right now."),
+              rows.map(a=>h(AccountCard,{key:a.name,a})));
+          })),
 
       /* ---- letters ---- */
       tab==="letters" && h(React.Fragment,null,
